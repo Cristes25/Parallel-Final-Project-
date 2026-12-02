@@ -29,11 +29,12 @@ scripts/      plotting / utilities
 
 ## Build and Test
 ```bash
-make          # builds seq_demo and test_small
+make          # builds seq_demo, test_small and bench
 make test     # runs the 4x4 tests that can be verified by hand
 ./build/seq_demo images/portrait_512.png results/portrait_512
+make bench    # full benchmark: sequential vs OpenMP (vs Pthreads) -> results/bench.csv
 ```
-Requires `gcc` and `make`. To read/write PNG/JPG, `stb_image.h` and
+Requires `gcc` and `make` with OpenMP (on Windows, use WSL/Ubuntu: `sudo apt install build-essential`). To read/write PNG/JPG, `stb_image.h` and
 `stb_image_write.h` must be in `third_party/` (the Makefile detects them automatically).
 Without them, only `.pgm` files work.
 
@@ -68,7 +69,14 @@ the same crop. Images are converted to a single grayscale channel when loaded.
   `max_diff = 0` against the sequential one.
 
 ## OpenMP Implementation (Cristiana)
-_(pending: file, scheduling choices, how rows are split, how to run, issues found)_
+**Files:** `include/omp_kernels.h`, `src/omp_kernels.c` — `blur_omp(..., p, sched)` and `scale_omp(..., p, sched)`.
+
+- **Decomposition:** `#pragma omp parallel for num_threads(p)` over the **output rows**. Each iteration calls `blur_rows` / `scale_rows` for one row (`[y, y+1)`), so the per-pixel math is exactly Thelma's sequential code and the output is identical (`max_diff = 0`).
+- **Scheduling compared:**
+  - `schedule(static)`: each thread gets one contiguous block of ~h/p rows. Lowest overhead; each thread streams through its own band of the image.
+  - `schedule(dynamic, 1)`: threads take one row at a time from a shared counter. It balances uneven work, but every row costs an atomic grab, and neighbouring rows land on different threads. Our rows all cost the same, so we expect no load-balancing benefit, only overhead.
+- **Races / deadlock:** `default(none)` declares every variable's sharing explicitly (pattern from the course example `openmp/image-kernel-apply`). Each iteration writes only its own output row and the input is read-only, so there are no data races and no locks or atomics are needed. The only synchronisation is the implicit barrier at the end of `parallel for`, so deadlock is impossible.
+- **What we did not take from the course example:** it averages only valid neighbours at the border (renormalisation, which the spec forbids), uses a 31×31 RGB kernel, averages 3 runs with no warm-up and never compares outputs.
 
 ## Pthreads Implementation (Jorge)
 _(pending: file, row-range decomposition, join/barrier usage, how to run, issues found)_
@@ -78,6 +86,17 @@ _(pending: file, row-range decomposition, join/barrier usage, how to run, issues
 - 1 untimed warm-up run + 5 timed runs per configuration; report median and range.
 - Disk I/O is excluded from timing.
 - Threads p ∈ {1, 2, 4, 8}; OpenMP compares `static` vs. `dynamic` scheduling.
+
+**Benchmark program (Cristiana):** `src/bench.c` → `./build/bench [-o results/bench.csv] [-r 5] [-t 1,2,4,8] [image ...]`
+- Runs sequential, OpenMP static, OpenMP dynamic and (once `src/pthread_kernels.c` exists) Pthreads for blur, down 0.5× and up 2.0× on the four test images (or the images given on the command line, any size).
+- Keeps the CPU busy for ~0.5 s before the first timed run so the laptop's clock has ramped up (otherwise the sequential baseline, measured first, can run slower and inflate every speedup).
+- Times only the kernel call with `omp_get_wtime()`; loading, saving and allocation are outside the timed region.
+- Compares every parallel output with the sequential one using `image_compare` and records `max_diff` and `n_diff` in the CSV; exits with code 2 if any differ.
+- CSV columns: `image, class, size, operation, in_w, in_h, out_w, out_h, mechanism, schedule, threads, median_ms, min_ms, max_ms, range_ms, speedup, efficiency, max_diff, n_diff`.
+- Saves `results/<image>/{blur,down_0.5x,up_2.0x}_{seq,omp,pth}.png`.
+- `results/` is in `.gitignore`; commit the final CSV with `git add -f results/bench.csv`.
+
+**Before the final run:** laptop plugged in, Windows power mode *Best performance*, other apps closed. The Ryzen 5 7235HS has 4 cores / 8 threads, so p = 8 uses hyper-threading.
 
 ## Results and Analysis
 
